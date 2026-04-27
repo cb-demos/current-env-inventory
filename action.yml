@@ -1,0 +1,199 @@
+apiVersion: automation.cloudbees.io/v1alpha1
+kind: action
+name: current-env-inventory
+
+inputs:
+  organization-id:
+    description: 'The CloudBees organization ID'
+    required: true
+  environment-name:
+    description: 'The CloudBees environment name to query'
+    required: true
+  artifact-name:
+    description: 'The artifact name to find the version for'
+    required: true
+  api-token:
+    description: 'CloudBees API Personal Access Token'
+    required: true
+  page-length:
+    description: 'Number of inventory items to fetch per page'
+    required: false
+    default: '50'
+
+outputs:
+  artifact-version:
+    description: The version of the artifact deployed in the specified environment
+    value: ${{steps.fetch-inventory.outputs.artifact-version}}
+  environment-name:
+    description: Name of the environment
+    value: ${{steps.fetch-inventory.outputs.environment-name}}
+  resource-name:
+    description: Name of the resource/component
+    value: ${{steps.fetch-inventory.outputs.resource-name}}
+
+runs:
+  using: composite
+  steps:
+    - name: Fetch environment inventory
+      id: fetch-inventory
+      uses: docker://ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+      shell: bash
+      env:
+        UNIFY_PAT: ${{ inputs.api-token }}
+        ORGANIZATION_ID: ${{ inputs.organization-id }}
+        ENVIRONMENT_NAME: ${{ inputs.environment-name }}
+        ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        PAGE_LENGTH: ${{ inputs.page-length }}
+      run: |
+        cat > get_inventory.py << 'EOF'
+        #!/usr/bin/env -S uv run
+        # /// script
+        # requires-python = ">=3.11"
+        # dependencies = [
+        #   "httpx",
+        # ]
+        # ///
+
+        import httpx
+        import sys
+        import os
+        import json
+
+        # Get inputs from environment
+        pat = os.environ.get("UNIFY_PAT")
+        organization_id = os.environ.get("ORGANIZATION_ID")
+        environment_name = os.environ.get("ENVIRONMENT_NAME")
+        artifact_name = os.environ.get("ARTIFACT_NAME")
+        page_length = os.environ.get("PAGE_LENGTH", "50")
+
+        if not pat:
+            print("ERROR: UNIFY_PAT not found in environment")
+            sys.exit(1)
+
+        if not organization_id:
+            print("ERROR: ORGANIZATION_ID not found in environment")
+            sys.exit(1)
+
+        if not environment_name:
+            print("ERROR: ENVIRONMENT_NAME not found in environment")
+            sys.exit(1)
+
+        if not artifact_name:
+            print("ERROR: ARTIFACT_NAME not found in environment")
+            sys.exit(1)
+
+        headers = {
+            "Authorization": f"Bearer {pat}"
+        }
+
+        # Step 1: Fetch environment ID from environment name
+        print(f"Step 1: Fetching environment ID for '{environment_name}'...")
+        endpoints_url = f"https://api.cloudbees.io/v1/resources/{organization_id}/endpoints"
+        endpoints_params = {
+            "filter.contributionTypes": "cb.platform.environment",
+            "parents": "true",
+            "pagination.pageLength": "1000"
+        }
+
+        response = httpx.get(endpoints_url, params=endpoints_params, headers=headers)
+
+        if response.status_code != 200:
+            print(f"ERROR: Endpoints API request failed with status {response.status_code}")
+            print(f"Response: {response.text}")
+            sys.exit(1)
+
+        endpoints_data = response.json()
+        endpoints = endpoints_data.get("endpoints", [])
+        print(f"Found {len(endpoints)} environments")
+
+        # Find matching environment by name
+        environment_id = None
+        for endpoint in endpoints:
+            ep_name = endpoint.get("name", "")
+            ep_id = endpoint.get("id", "")
+            print(f"  - {ep_name} (ID: {ep_id})")
+
+            if ep_name == environment_name:
+                environment_id = ep_id
+                print(f"  ✓ MATCH! Environment ID: {environment_id}")
+                break
+
+        if not environment_id:
+            print(f"\nERROR: Environment '{environment_name}' not found")
+            sys.exit(1)
+
+        # Step 2: Fetch inventory for the environment
+        print(f"\nStep 2: Fetching inventory for environment '{environment_name}' (ID: {environment_id})...")
+        inventory_url = f"https://api.cloudbees.io/v3/organizations/{organization_id}/environments-inventory"
+        inventory_params = {
+            "pagination.page_length": page_length,
+            "pagination.page": "1",
+            "filter.environmentIds": environment_id
+        }
+
+        response = httpx.get(inventory_url, params=inventory_params, headers=headers)
+
+        if response.status_code != 200:
+            print(f"ERROR: Inventory API request failed with status {response.status_code}")
+            print(f"Response: {response.text}")
+            sys.exit(1)
+
+        inventory_data = response.json()
+        inventory_items = inventory_data.get("inventoryItems", [])
+        print(f"Found {len(inventory_items)} inventory items")
+
+        # Step 3: Find the matching artifact
+        found = False
+        artifact_version = None
+        resource_name = None
+
+        for item in inventory_items:
+            item_artifact_name = item.get("artifactName", "")
+            item_resource_name = item.get("resourceName", "")
+
+            print(f"  - {item_artifact_name} (resource: {item_resource_name})")
+
+            if item_artifact_name == artifact_name:
+                # Found matching artifact, get the version from deployments
+                deployments = item.get("deployments", [])
+                for deployment in deployments:
+                    env = deployment.get("environment", {})
+                    if env.get("id") == environment_id:
+                        artifact_version = deployment.get("artifactVersion", "")
+                        resource_name = item_resource_name
+                        found = True
+                        print(f"    ✓ MATCH! Version: {artifact_version}")
+                        break
+
+                if found:
+                    break
+
+        if not found:
+            print(f"\nERROR: Artifact '{artifact_name}' not found in environment '{environment_name}'")
+            sys.exit(1)
+
+        print(f"\n✓ Found deployment:")
+        print(f"  Artifact: {artifact_name}")
+        print(f"  Version: {artifact_version}")
+        print(f"  Environment: {environment_name}")
+        print(f"  Resource: {resource_name}")
+
+        # Set outputs using CloudBees style
+        output_dir = os.environ.get("CLOUDBEES_OUTPUTS")
+        if output_dir and os.path.isdir(output_dir):
+            # Write each output to a separate file in the output directory
+            with open(os.path.join(output_dir, "artifact-version"), "w") as f:
+                f.write(artifact_version)
+            with open(os.path.join(output_dir, "environment-name"), "w") as f:
+                f.write(environment_name)
+            with open(os.path.join(output_dir, "resource-name"), "w") as f:
+                f.write(resource_name)
+
+        print(f"\nOutputs set:")
+        print(f"  artifact-version: {artifact_version}")
+        print(f"  environment-name: {environment_name}")
+        print(f"  resource-name: {resource_name}")
+        EOF
+
+        chmod +x get_inventory.py
+        ./get_inventory.py
