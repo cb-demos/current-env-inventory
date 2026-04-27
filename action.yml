@@ -24,12 +24,21 @@ outputs:
   artifact-version:
     description: The version of the artifact deployed in the specified environment
     value: ${{steps.fetch-inventory.outputs.artifact-version}}
+  artifact-url:
+    description: The URL of the artifact (e.g., Docker image URL)
+    value: ${{steps.fetch-inventory.outputs.artifact-url}}
+  artifact-id:
+    description: The unique ID of the artifact
+    value: ${{steps.fetch-inventory.outputs.artifact-id}}
   environment-name:
     description: Name of the environment
     value: ${{steps.fetch-inventory.outputs.environment-name}}
   resource-name:
     description: Name of the resource/component
     value: ${{steps.fetch-inventory.outputs.resource-name}}
+  component-id:
+    description: The component ID (resourceId)
+    value: ${{steps.fetch-inventory.outputs.component-id}}
 
 runs:
   using: composite
@@ -146,10 +155,12 @@ runs:
         found = False
         artifact_version = None
         resource_name = None
+        component_id = None
 
         for item in inventory_items:
             item_artifact_name = item.get("artifactName", "")
             item_resource_name = item.get("resourceName", "")
+            item_resource_id = item.get("resourceId", "")
 
             print(f"  - {item_artifact_name} (resource: {item_resource_name})")
 
@@ -161,8 +172,9 @@ runs:
                     if env.get("id") == environment_id:
                         artifact_version = deployment.get("artifactVersion", "")
                         resource_name = item_resource_name
+                        component_id = item_resource_id
                         found = True
-                        print(f"    ✓ MATCH! Version: {artifact_version}")
+                        print(f"    ✓ MATCH! Version: {artifact_version}, Component ID: {component_id}")
                         break
 
                 if found:
@@ -172,11 +184,55 @@ runs:
             print(f"\nERROR: Artifact '{artifact_name}' not found in environment '{environment_name}'")
             sys.exit(1)
 
+        # Step 4: Fetch artifact details (URL and ID) from component
+        print(f"\nStep 3: Fetching artifact details from component '{component_id}'...")
+        artifact_url = f"https://api.cloudbees.io/v3/components/{component_id}/artifactinfos"
+        artifact_params = {
+            "pagination.page_length": "100",
+            "pagination.page": "1"
+        }
+
+        response = httpx.get(artifact_url, params=artifact_params, headers=headers)
+
+        if response.status_code != 200:
+            print(f"ERROR: Artifact info API request failed with status {response.status_code}")
+            print(f"Response: {response.text}")
+            sys.exit(1)
+
+        artifact_data = response.json()
+        artifacts = artifact_data.get("artifacts", [])
+        print(f"Found {len(artifacts)} artifact versions")
+
+        # Find the artifact with matching version
+        artifact_url_value = None
+        artifact_id = None
+
+        for artifact in artifacts:
+            art_version = artifact.get("version", "")
+            art_name = artifact.get("name", "")
+
+            if art_version == artifact_version and art_name == artifact_name:
+                artifact_url_value = artifact.get("url", "")
+                artifact_id = artifact.get("id", "")
+                print(f"  ✓ MATCH! Found artifact with version {art_version}")
+                print(f"    URL: {artifact_url_value}")
+                print(f"    ID: {artifact_id}")
+                break
+
+        if not artifact_url_value or not artifact_id:
+            print(f"\nWARNING: Could not find artifact details for version {artifact_version}")
+            print(f"Continuing with available information...")
+            artifact_url_value = ""
+            artifact_id = ""
+
         print(f"\n✓ Found deployment:")
         print(f"  Artifact: {artifact_name}")
         print(f"  Version: {artifact_version}")
+        print(f"  URL: {artifact_url_value}")
+        print(f"  ID: {artifact_id}")
         print(f"  Environment: {environment_name}")
         print(f"  Resource: {resource_name}")
+        print(f"  Component ID: {component_id}")
 
         # Set outputs using CloudBees style
         output_dir = os.environ.get("CLOUDBEES_OUTPUTS")
@@ -184,15 +240,24 @@ runs:
             # Write each output to a separate file in the output directory
             with open(os.path.join(output_dir, "artifact-version"), "w") as f:
                 f.write(artifact_version)
+            with open(os.path.join(output_dir, "artifact-url"), "w") as f:
+                f.write(artifact_url_value)
+            with open(os.path.join(output_dir, "artifact-id"), "w") as f:
+                f.write(artifact_id)
             with open(os.path.join(output_dir, "environment-name"), "w") as f:
                 f.write(environment_name)
             with open(os.path.join(output_dir, "resource-name"), "w") as f:
                 f.write(resource_name)
+            with open(os.path.join(output_dir, "component-id"), "w") as f:
+                f.write(component_id)
 
         print(f"\nOutputs set:")
         print(f"  artifact-version: {artifact_version}")
+        print(f"  artifact-url: {artifact_url_value}")
+        print(f"  artifact-id: {artifact_id}")
         print(f"  environment-name: {environment_name}")
         print(f"  resource-name: {resource_name}")
+        print(f"  component-id: {component_id}")
         EOF
 
         chmod +x get_inventory.py
